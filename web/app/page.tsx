@@ -1,23 +1,30 @@
 'use client'
 
-import { useEffect, useRef, useState } from 'react'
-import { createClient } from '@supabase/supabase-js'
+import { useEffect, useState } from 'react'
+import type { Session, SupabaseClient } from '@supabase/supabase-js'
+import Login from './Login'
+import { supabase } from '@/lib/supabase'
+import { playChime, unlockChime } from '@/lib/chime'
+import { useTimer, type Action, type Phase, type Timer } from '@/lib/useTimer'
 
-const supabase = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL!,
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
-)
-
-interface TimerState {
-  timer_state: 'stopped' | 'running' | 'paused'
-  session_state: 'focus' | 'shortBreak' | 'longBreak'
-  time_remaining: number
-  session_count: number
-  updated_at: string
+const LABELS: Record<Phase, string> = {
+  focus: 'Focus',
+  shortBreak: 'Short break',
+  longBreak: 'Long break',
 }
 
-// The Mac pushes its status every 10 seconds; anything older means it's gone quiet.
-const OFFLINE_AFTER_MS = 30_000
+const COLORS: Record<Phase, string> = {
+  focus: 'var(--clay)',
+  shortBreak: 'var(--olive)',
+  longBreak: 'var(--sky)',
+}
+
+// Same limits and steps as the Mac app's settings.
+const LENGTHS: Record<Phase, { min: number; max: number; step: number }> = {
+  focus: { min: 5, max: 120, step: 5 },
+  shortBreak: { min: 1, max: 30, step: 1 },
+  longBreak: { min: 5, max: 60, step: 5 },
+}
 
 function formatTime(seconds: number) {
   const m = Math.floor(seconds / 60).toString().padStart(2, '0')
@@ -25,173 +32,149 @@ function formatTime(seconds: number) {
   return `${m}:${s}`
 }
 
-const SESSION_LABELS: Record<string, string> = {
-  focus: 'Focus',
-  shortBreak: 'Short break',
-  longBreak: 'Long break',
-}
-
-const SESSION_COLORS: Record<string, string> = {
-  focus: 'var(--clay)',
-  shortBreak: 'var(--olive)',
-  longBreak: 'var(--sky)',
-}
-
-function sessionDetail(state: TimerState) {
-  const inCycle = state.session_count % 4
-  if (state.session_state === 'focus') return `Session ${inCycle + 1} of 4`
-  if (state.session_state === 'shortBreak') return `After session ${inCycle}`
+function sessionDetail(timer: Timer) {
+  const inCycle = timer.session_count % 4
+  if (timer.phase === 'focus') return `Session ${inCycle + 1} of 4`
+  if (timer.phase === 'shortBreak') return `After session ${inCycle}`
   return 'Cycle complete'
 }
 
-function upNext(state: TimerState) {
-  if (state.session_state !== 'focus') return 'Focus'
-  return (state.session_count + 1) % 4 === 0 ? 'Long break' : 'Short break'
+function upNext(timer: Timer) {
+  if (timer.phase !== 'focus') return 'Focus'
+  return (timer.session_count + 1) % 4 === 0 ? 'Long break' : 'Short break'
 }
 
-async function sendCommand(command: string) {
-  await supabase.from('timer_state').update({ command }).eq('id', 1)
+function phaseMinutes(timer: Timer) {
+  if (timer.phase === 'focus') return timer.focus_minutes
+  if (timer.phase === 'shortBreak') return timer.short_break_minutes
+  return timer.long_break_minutes
 }
 
 export default function Page() {
-  const [state, setState] = useState<TimerState | null>(null)
-  const [displayTime, setDisplayTime] = useState(0)
-  const [loading, setLoading] = useState(true)
-  const [pending, setPending] = useState(false)
-  const [now, setNow] = useState(() => Date.now())
-  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
-  const pendingTimeout = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // undefined until we know whether there's a saved sign-in
+  const [session, setSession] = useState<Session | null | undefined>(undefined)
 
-  // Snap display time to real value on every DB update
   useEffect(() => {
-    if (state) setDisplayTime(state.time_remaining)
-    setPending(false)
-  }, [state])
-
-  // Local 1-second tick — only while running
-  useEffect(() => {
-    if (intervalRef.current) clearInterval(intervalRef.current)
-    if (state?.timer_state !== 'running') return
-    intervalRef.current = setInterval(() => {
-      setDisplayTime(t => Math.max(0, t - 1))
-    }, 1000)
-    return () => {
-      if (intervalRef.current) clearInterval(intervalRef.current)
-    }
-  }, [state?.timer_state, state?.time_remaining])
-
-  // Re-check whether the Mac is still reporting in
-  useEffect(() => {
-    const id = setInterval(() => setNow(Date.now()), 5000)
-    return () => clearInterval(id)
+    if (!supabase) return
+    // Also reports the saved session as soon as it's subscribed.
+    const { data } = supabase.auth.onAuthStateChange((_event, session) => setSession(session))
+    return () => data.subscription.unsubscribe()
   }, [])
 
-  async function send(command: string) {
-    setPending(true)
-    if (pendingTimeout.current) clearTimeout(pendingTimeout.current)
-    pendingTimeout.current = setTimeout(() => setPending(false), 15_000)
-    await sendCommand(command)
-  }
-
-  async function logout() {
-    await fetch('/api/auth', { method: 'DELETE' })
-    window.location.href = '/login'
-  }
-
-  useEffect(() => {
-    // Fetch initial state
-    supabase
-      .from('timer_state')
-      .select('timer_state,session_state,time_remaining,session_count,updated_at')
-      .eq('id', 1)
-      .single()
-      .then(({ data }) => {
-        if (data) setState(data as TimerState)
-        setLoading(false)
-      })
-
-    // Real-time subscription
-    const channel = supabase
-      .channel('timer')
-      .on(
-        'postgres_changes',
-        { event: 'UPDATE', schema: 'public', table: 'timer_state' },
-        (payload) => {
-          setState(payload.new as TimerState)
-        }
-      )
-      .subscribe()
-
-    return () => { supabase.removeChannel(channel) }
-  }, [])
-
-  if (loading || !state) {
+  if (!supabase) {
     return (
-      <main style={styles.message}>
-        <h1 style={styles.brand}>Pomodoro</h1>
-        <p style={styles.muted}>
-          {loading
-            ? 'Connecting…'
-            : 'Mac app is not connected. Make sure remote control is enabled in settings.'}
-        </p>
-      </main>
+      <Message>
+        Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY, then build the page again.
+      </Message>
+    )
+  }
+  if (session === undefined) return <Message>Connecting…</Message>
+  if (session === null) return <Login supabase={supabase} />
+  return <TimerScreen key={session.user.id} supabase={supabase} userId={session.user.id} />
+}
+
+function Message({ children }: { children: React.ReactNode }) {
+  return (
+    <main style={styles.message}>
+      <h1 style={styles.brand}>Pomodoro</h1>
+      <p style={styles.muted}>{children}</p>
+    </main>
+  )
+}
+
+function TimerScreen({ supabase, userId }: { supabase: SupabaseClient; userId: string }) {
+  const { timer, remaining, pending, error, send } = useTimer(supabase, userId, playChime)
+
+  const title = timer && timer.status !== 'stopped' ? `${formatTime(remaining)} · ${LABELS[timer.phase]}` : 'Pomodoro'
+  useEffect(() => {
+    document.title = title
+  }, [title])
+
+  // Only this device: the default would sign out every device.
+  const signOut = () => supabase.auth.signOut({ scope: 'local' })
+
+  if (!timer) {
+    return (
+      <Message>
+        {error || 'Connecting…'}
+        {error && (
+          <>
+            {' '}
+            <button onClick={signOut} style={styles.link}>Sign out</button>
+          </>
+        )}
+      </Message>
     )
   }
 
-  const accent = SESSION_COLORS[state.session_state] ?? 'var(--clay)'
-  const isRunning = state.timer_state === 'running'
-  const isPaused = state.timer_state === 'paused'
-  const isStopped = state.timer_state === 'stopped'
-  const connected = now - Date.parse(state.updated_at) < OFFLINE_AFTER_MS
-  const primaryLabel = pending ? 'Sending…' : isRunning ? 'Pause' : isPaused ? 'Resume' : 'Start'
+  const isRunning = timer.status === 'running'
+  const isPaused = timer.status === 'paused'
+  const isStopped = timer.status === 'stopped'
+  const minutes = phaseMinutes(timer)
+  const length = LENGTHS[timer.phase]
+
+  function press(action: Action, minutes?: number) {
+    unlockChime()
+    send(action, minutes)
+  }
 
   return (
     <main style={styles.screen}>
       <header style={styles.header}>
         <h1 style={styles.brand}>Pomodoro</h1>
-        <span style={styles.chip}>
-          <span style={{ ...styles.dot, background: connected ? 'var(--olive)' : 'var(--idle)' }} />
-          {connected ? 'Mac connected' : 'Mac offline'}
-        </span>
+        <button onClick={signOut} style={styles.link}>Sign out</button>
       </header>
 
       <section style={styles.center}>
         <div style={styles.sessionRow}>
-          <span style={{ ...styles.dot, width: 8, height: 8, background: accent }} />
-          <span style={{ fontWeight: 500, color: 'var(--text-2)' }}>{SESSION_LABELS[state.session_state]}</span>
+          <span style={{ ...styles.dot, width: 8, height: 8, background: COLORS[timer.phase] }} />
+          <span style={{ fontWeight: 500, color: 'var(--text-2)' }}>{LABELS[timer.phase]}</span>
           <span style={styles.muted} aria-hidden="true">·</span>
-          <span style={styles.muted}>{sessionDetail(state)}</span>
+          <span style={styles.muted}>{sessionDetail(timer)}</span>
         </div>
-        <div style={styles.timer} aria-live="off">{formatTime(displayTime)}</div>
-        <p style={{ ...styles.muted, margin: 0 }}>Up next: {upNext(state)}</p>
+        <div style={styles.timer} role="timer">{formatTime(remaining)}</div>
+        {isStopped ? (
+          <div style={styles.minutes}>
+            <button
+              style={styles.step}
+              aria-label="Shorter"
+              disabled={pending || minutes <= length.min}
+              onClick={() => press('set_minutes', Math.max(length.min, minutes - length.step))}
+            >
+              −
+            </button>
+            <span>{minutes} min</span>
+            <button
+              style={styles.step}
+              aria-label="Longer"
+              disabled={pending || minutes >= length.max}
+              onClick={() => press('set_minutes', Math.min(length.max, minutes + length.step))}
+            >
+              +
+            </button>
+          </div>
+        ) : (
+          <p style={styles.muted}>Up next: {upNext(timer)}</p>
+        )}
       </section>
 
       <footer style={styles.controls}>
-        <button
-          style={styles.primary}
-          disabled={pending}
-          onClick={() => send(isRunning ? 'pause' : 'start')}
-        >
-          {!pending && (isRunning ? <PauseIcon /> : <PlayIcon />)}
-          {primaryLabel}
+        {error && <p role="alert" style={styles.error}>{error}</p>}
+        <button style={styles.primary} disabled={pending} onClick={() => press(isRunning ? 'pause' : 'start')}>
+          {isRunning ? <PauseIcon /> : <PlayIcon />}
+          {isRunning ? 'Pause' : isPaused ? 'Resume' : 'Start'}
         </button>
 
         <div style={styles.row}>
-          <button style={styles.secondary} disabled={pending} onClick={() => send('skip')}>
+          <button style={styles.secondary} disabled={pending} onClick={() => press('skip')}>
             <SkipIcon />
             Skip
           </button>
-          <button style={styles.secondary} disabled={pending || isStopped} onClick={() => send('stop')}>
+          <button style={styles.secondary} disabled={pending || isStopped} onClick={() => press('stop')}>
             <StopIcon />
             Stop
           </button>
         </div>
-
-        <p style={styles.footnote}>
-          {isRunning ? 'Running' : isPaused ? 'Paused' : 'Stopped'}
-          <span aria-hidden="true"> · </span>
-          <button onClick={logout} style={styles.link}>Log out</button>
-        </p>
       </footer>
     </main>
   )
@@ -262,18 +245,6 @@ const styles: Record<string, React.CSSProperties> = {
     fontWeight: 400,
     lineHeight: 1.2,
   },
-  chip: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: 6,
-    height: 28,
-    padding: '0 11px',
-    borderRadius: 14,
-    background: 'var(--surface)',
-    border: '1px solid var(--border)',
-    fontSize: 12,
-    color: 'var(--text-2)',
-  },
   dot: {
     display: 'block',
     width: 7,
@@ -306,6 +277,29 @@ const styles: Record<string, React.CSSProperties> = {
     color: 'var(--muted)',
     fontSize: 14,
     margin: 0,
+  },
+  minutes: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 14,
+    fontSize: 15,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  step: {
+    width: 44,
+    height: 44,
+    border: '1px solid var(--border)',
+    borderRadius: 12,
+    background: 'var(--surface)',
+    color: 'var(--text-2)',
+    fontSize: 20,
+    lineHeight: 1,
+  },
+  error: {
+    margin: 0,
+    textAlign: 'center',
+    color: 'var(--danger)',
+    fontSize: 14,
   },
   controls: {
     display: 'flex',

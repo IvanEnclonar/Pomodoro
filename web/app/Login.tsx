@@ -1,30 +1,20 @@
-'use client'
-
 import { useState } from 'react'
-import { useRouter } from 'next/navigation'
+import type { SupabaseClient } from '@supabase/supabase-js'
 
-export default function LoginPage() {
+export default function Login({ supabase }: { supabase: SupabaseClient }) {
+  const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
-  const router = useRouter()
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
     setLoading(true)
     setError('')
-
-    const res = await fetch('/api/auth', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password }),
-    })
-
-    if (res.ok) {
-      router.replace('/')
-    } else {
-      const { error } = await res.json()
-      setError(error ?? 'Incorrect password')
+    // On success the page notices the new session and shows the timer.
+    const { error } = await supabase.auth.signInWithPassword({ email, password })
+    if (error) {
+      setError(error.message)
       setLoading(false)
     }
   }
@@ -34,22 +24,31 @@ export default function LoginPage() {
       <div style={styles.card}>
         <div style={styles.heading}>
           <h1 style={styles.title}>Pomodoro</h1>
-          <p style={styles.subtitle}>Enter your password to control the timer on your Mac.</p>
+          <p style={styles.subtitle}>Sign in to use your timer on this device.</p>
         </div>
         <form onSubmit={handleSubmit} style={styles.form}>
-          <label htmlFor="password" style={styles.label}>Password</label>
+          <label htmlFor="email" style={styles.label}>Email</label>
+          <input
+            id="email"
+            type="email"
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            style={styles.input}
+            autoFocus
+            autoComplete="username"
+          />
+          <label htmlFor="password" style={{ ...styles.label, marginTop: 8 }}>Password</label>
           <input
             id="password"
             type="password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             style={styles.input}
-            autoFocus
             autoComplete="current-password"
           />
           {error && <p role="alert" style={styles.error}>{error}</p>}
-          <button type="submit" disabled={loading || !password} style={styles.button}>
-            {loading ? 'Checking…' : 'Unlock'}
+          <button type="submit" disabled={loading || !email || !password} style={styles.button}>
+            {loading ? 'Signing in…' : 'Sign in'}
           </button>
         </form>
       </div>

@@ -1,8 +1,8 @@
 import type { Metadata, Viewport } from 'next'
 
 export const metadata: Metadata = {
-  title: 'Pomodoro Remote',
-  description: 'Control your Pomodoro timer from your phone',
+  title: 'Pomodoro',
+  description: 'Your Pomodoro timer on every device',
 }
 
 export const viewport: Viewport = {

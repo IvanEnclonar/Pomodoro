@@ -23,6 +23,9 @@ struct StatsView: View {
     @State private var hoveredWeekDay: String?
     @State private var hoveredHeatDay: String?
     @State private var weekChartWidth: CGFloat = 0
+    @State private var isLoggingTime = false
+    /// The last time added by hand, while its undo toast is showing.
+    @State private var loggedTime: LoggedTime?
 
     private let cellSize: CGFloat = 44
     private var columns: [GridItem] {
@@ -45,18 +48,30 @@ struct StatsView: View {
         // The toolbar has no background of its own, so stop the content at its edge
         // rather than letting it scroll up behind the window buttons and tabs.
         .clipped()
+        .loggedTimeToast($loggedTime, timerManager: timerManager)
     }
 
     // MARK: - Today
 
     private var todaySection: some View {
         VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(Date.now.formatted(.dateTime.weekday(.wide).month(.wide).day()))
-                    .font(.system(size: 13))
-                    .foregroundStyle(Paper.textMuted)
-                Text("Today")
-                    .font(theme.display(32))
+            HStack(alignment: .bottom) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(Date.now.formatted(.dateTime.weekday(.wide).month(.wide).day()))
+                        .font(.system(size: 13))
+                        .foregroundStyle(Paper.textMuted)
+                    Text("Today")
+                        .font(theme.display(32))
+                }
+                Spacer()
+                Button { isLoggingTime = true } label: {
+                    Label("Log time", systemImage: "plus")
+                }
+                .buttonStyle(PaperButtonStyle(prominence: .secondary, height: 32, fontSize: 13, cornerRadius: 8))
+                .help("Add focus time you forgot to track")
+                .popover(isPresented: $isLoggingTime, arrowEdge: .bottom) {
+                    LogTimeView(timerManager: timerManager, mode: .add) { loggedTime = $0 }
+                }
             }
 
             HStack(spacing: 0) {

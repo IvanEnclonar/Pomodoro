@@ -100,7 +100,7 @@ struct TimerView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay(alignment: .bottom) {
             if let toast = timerManager.openSessionToast {
-                OpenSessionToastView(toast: toast, undo: timerManager.undoOpenSessionEnd)
+                UndoToastView(message: toast.message, undo: timerManager.undoOpenSessionEnd)
                     .padding(.bottom, 20)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                     .task(id: toast.id) {

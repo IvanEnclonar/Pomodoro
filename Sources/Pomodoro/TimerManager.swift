@@ -14,22 +14,6 @@ enum TimerState {
     case paused
 }
 
-struct TimerStatus: Codable, Sendable {
-    let timerState: String
-    let sessionState: String
-    let timeRemaining: Int
-    let sessionCount: Int
-    let updatedAt: String
-
-    enum CodingKeys: String, CodingKey {
-        case timerState = "timer_state"
-        case sessionState = "session_state"
-        case timeRemaining = "time_remaining"
-        case sessionCount = "session_count"
-        case updatedAt = "updated_at"
-    }
-}
-
 class TimerManager: ObservableObject {
     @Published var timeRemaining: Int
     @Published var sessionState: SessionState = .focus
@@ -46,7 +30,7 @@ class TimerManager: ObservableObject {
     @AppStorage("autoStartBreaks") var autoStartBreaks: Bool = false
     @AppStorage("streakMinMinutes") var streakMinMinutes: Int = 25
 
-    // Remote control
+    // Sync across devices
     @AppStorage("supabaseUrl") var supabaseUrl: String = ""
     @AppStorage("supabaseKey") var supabaseKey: String = ""
     @AppStorage("remoteControlEnabled") var remoteControlEnabled: Bool = false
@@ -104,6 +88,18 @@ class TimerManager: ObservableObject {
     
     private var timer: AnyCancellable?
     private var tickCounter: Int = 0
+
+    /// Called after the timer changes here, so sync can pass it on.
+    var onLocalChange: (() -> Void)?
+    /// When the running session ends. Only set while syncing: every device has to agree on
+    /// the end, so time asleep counts. Without sync the timer counts ticks instead.
+    private var endsAt: Date?
+    var followsClock = false {
+        didSet {
+            guard followsClock != oldValue, timerState == .running else { return }
+            endsAt = followsClock ? Date().addingTimeInterval(Double(timeRemaining)) : nil
+        }
+    }
     
     var progress: Double {
         let total = totalDuration(for: sessionState)
@@ -126,33 +122,11 @@ class TimerManager: ObservableObject {
     }
     
     // Update the display time immediately if settings change while stopped
-    func currentStatus() -> TimerStatus {
-        let timerStateStr: String
-        switch timerState {
-        case .running: timerStateStr = "running"
-        case .paused:  timerStateStr = "paused"
-        case .stopped: timerStateStr = "stopped"
-        }
-        let sessionStateStr: String
-        switch sessionState {
-        case .focus:       sessionStateStr = "focus"
-        case .shortBreak:  sessionStateStr = "shortBreak"
-        case .longBreak:   sessionStateStr = "longBreak"
-        }
-        let iso = ISO8601DateFormatter()
-        return TimerStatus(
-            timerState: timerStateStr,
-            sessionState: sessionStateStr,
-            timeRemaining: timeRemaining,
-            sessionCount: sessionCount,
-            updatedAt: iso.string(from: Date())
-        )
-    }
-
     func updateTimeForCurrentSettings() {
         if timerState == .stopped {
             timeRemaining = totalDuration(for: sessionState)
         }
+        onLocalChange?()
     }
     
     func start() {
@@ -161,24 +135,40 @@ class TimerManager: ObservableObject {
             timeRemaining = totalDuration(for: sessionState)
         }
         timerState = .running
-        timer = Timer.publish(every: 1, on: .main, in: .common)
-            .autoconnect()
-            .sink { [weak self] _ in
-                self?.tick()
-            }
+        endsAt = followsClock ? Date().addingTimeInterval(Double(timeRemaining)) : nil
+        startTicking()
+        onLocalChange?()
+    }
+
+    private func startTicking() {
+        let ticks = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+        guard let endsAt else {
+            timer = ticks.sink { [weak self] _ in self?.tick() }
+            return
+        }
+        // Line the ticks up with the end, so the countdown never skips or repeats a second.
+        let left = max(0, endsAt.timeIntervalSinceNow)
+        timer = Just(Date())
+            .delay(for: .seconds(left.truncatingRemainder(dividingBy: 1)), scheduler: RunLoop.main, options: nil)
+            .flatMap { ticks.prepend($0) }
+            .sink { [weak self] _ in self?.tick() }
     }
     
     func pause() {
         timerState = .paused
+        endsAt = nil
         timer?.cancel()
+        onLocalChange?()
     }
     
     func stop() {
         timerState = .stopped
+        endsAt = nil
         timer?.cancel()
         tickCounter = 0
         saveWeeklyHistory()
         timeRemaining = totalDuration(for: sessionState)
+        onLocalChange?()
     }
     
     func skip() {
@@ -194,18 +184,29 @@ class TimerManager: ObservableObject {
             updateTodayHistoryLive()
         }
         
-        if timeRemaining > 0 {
+        if let endsAt {
+            timeRemaining = max(0, Int(endsAt.timeIntervalSinceNow.rounded()))
+            if timeRemaining == 0 {
+                announceCompletion()
+                nextSession()
+            }
+        } else if timeRemaining > 0 {
             timeRemaining -= 1
         } else {
-            if sessionState == .focus {
-                sessionsCompletedToday += 1
-            }
-            // Play ding sound
-            NSSound(named: NSSound.Name(completionSound))?.play()
-            // Show the window
-            Task { @MainActor in WindowDelegate.shared.showWindow() }
+            announceCompletion()
             nextSession()
         }
+    }
+
+    /// Counts the session that just ended and gets the user's attention.
+    private func announceCompletion() {
+        if sessionState == .focus {
+            sessionsCompletedToday += 1
+        }
+        // Play ding sound
+        NSSound(named: NSSound.Name(completionSound))?.play()
+        // Show the window
+        Task { @MainActor in WindowDelegate.shared.showWindow() }
     }
     
     private func nextSession() {
@@ -394,13 +395,103 @@ extension TimerManager {
             start()
         } else {
             timerState = saved.state
+            onLocalChange?()
         }
     }
 
-    private func addFocusTime(_ seconds: Int) {
+    static let secondsPerDay = 86_400
+
+    /// Focus time recorded on the given day, in seconds.
+    func focusTime(on date: Date) -> Int {
+        weeklyHistory[dateFormatter().string(from: date)] ?? 0
+    }
+
+    /// Adds focus time to a day, today by default. Pass a negative amount to take it back.
+    func addFocusTime(_ seconds: Int, on date: Date = Date()) {
         checkAndUpdateDailyReset()
-        focusTimeToday = max(0, focusTimeToday + seconds)
-        weeklyHistory[dateFormatter().string(from: Date())] = focusTimeToday
+        let total = max(0, focusTime(on: date) + seconds)
+        // Today's total is kept separately and copied into the history on every tick.
+        if Calendar.current.isDateInToday(date) { focusTimeToday = total }
+        weeklyHistory[dateFormatter().string(from: date)] = total
         saveWeeklyHistory()
+    }
+}
+
+// MARK: - Sync
+
+extension SessionState {
+    /// The name used in the database.
+    var syncName: String {
+        switch self {
+        case .focus:      return "focus"
+        case .shortBreak: return "shortBreak"
+        case .longBreak:  return "longBreak"
+        }
+    }
+
+    init?(syncName: String) {
+        switch syncName {
+        case "focus":      self = .focus
+        case "shortBreak": self = .shortBreak
+        case "longBreak":  self = .longBreak
+        default:           return nil
+        }
+    }
+}
+
+/// Everything about the timer that all devices share.
+struct SharedTimer: Equatable {
+    var state: TimerState
+    var session: SessionState
+    var sessionCount: Int
+    /// Time left while stopped or paused; 0 while running, when `endsAt` says it instead.
+    var remaining: Int
+    var endsAt: Date?
+    var focusMinutes: Int
+    var shortBreakMinutes: Int
+    var longBreakMinutes: Int
+    var autoStartBreaks: Bool
+}
+
+extension TimerManager {
+    var shared: SharedTimer {
+        SharedTimer(
+            state: timerState,
+            session: sessionState,
+            sessionCount: sessionCount,
+            remaining: timerState == .running ? 0 : timeRemaining,
+            endsAt: timerState == .running ? endsAt : nil,
+            focusMinutes: focusDurationMinutes,
+            shortBreakMinutes: shortBreakDurationMinutes,
+            longBreakMinutes: longBreakDurationMinutes,
+            autoStartBreaks: autoStartBreaks
+        )
+    }
+
+    /// Switches to the state another device left the timer in.
+    func adopt(_ new: SharedTimer) {
+        checkAndUpdateDailyReset()
+        // Another device can report the end of a session just before our own tick does.
+        let justEnded = timerState == .running && new.session != sessionState
+            && (endsAt.map { $0.timeIntervalSinceNow < 1 } ?? false)
+        if justEnded { announceCompletion() }
+
+        if focusDurationMinutes != new.focusMinutes { focusDurationMinutes = new.focusMinutes }
+        if shortBreakDurationMinutes != new.shortBreakMinutes { shortBreakDurationMinutes = new.shortBreakMinutes }
+        if longBreakDurationMinutes != new.longBreakMinutes { longBreakDurationMinutes = new.longBreakMinutes }
+        if autoStartBreaks != new.autoStartBreaks { autoStartBreaks = new.autoStartBreaks }
+
+        timer?.cancel()
+        sessionState = new.session
+        sessionCount = new.sessionCount
+        timerState = new.state
+        endsAt = new.endsAt
+        if let endsAt {
+            timeRemaining = max(0, Int(endsAt.timeIntervalSinceNow.rounded()))
+            startTicking()
+        } else {
+            timeRemaining = new.remaining
+            saveWeeklyHistory()
+        }
     }
 }
