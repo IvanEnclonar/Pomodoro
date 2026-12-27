@@ -10,10 +10,9 @@ import Security
 final class SupabaseSync: ObservableObject {
     static let shared = SupabaseSync()
 
-    @Published private(set) var isSignedIn = false
-    @Published private(set) var isSigningIn = false
+    @Published private(set) var isUnlocked = false
+    @Published private(set) var isUnlocking = false
     @Published private(set) var message = ""
-    @Published private(set) var email = UserDefaults.standard.string(forKey: "supabaseEmail") ?? ""
 
     private weak var timerManager: TimerManager?
     private var session: Session?
@@ -23,11 +22,10 @@ final class SupabaseSync: ObservableObject {
     /// The last state both sides agreed on, and the server's number for it.
     private var agreed: (timer: SharedTimer, revision: Int)?
 
+    /// `token` is what the server gave this Mac in return for the PIN.
     private struct Session {
         let project: Project
-        var refreshToken: String
-        var accessToken = ""
-        var expiresAt = Date.distantPast
+        let token: String
     }
 
     // MARK: - Turning On and Off
@@ -37,44 +35,42 @@ final class SupabaseSync: ObservableObject {
         guard loop == nil else { return }
         guard let project = try? Project(timerManager),
               let token = TokenStore.load(for: project) else {
-            message = "Sign in to start syncing"
+            message = "Enter your PIN to start syncing"
             return
         }
-        run(Session(project: project, refreshToken: token))
+        run(Session(project: project, token: token))
     }
 
-    /// Stops syncing but stays signed in for next time.
+    /// Stops syncing but stays unlocked for next time.
     func stop() {
         loop?.cancel()
         nap?.cancel()
         loop = nil
         session = nil
         agreed = nil
-        isSignedIn = false
+        isUnlocked = false
         timerManager?.onLocalChange = nil
         timerManager?.followsClock = false
     }
 
-    func signIn(email: String, password: String) async -> Bool {
-        guard let timerManager, !isSigningIn else { return false }
-        isSigningIn = true
+    func unlock(pin: String) async -> Bool {
+        guard let timerManager, !isUnlocking else { return false }
+        isUnlocking = true
         message = ""
-        defer { isSigningIn = false }
+        defer { isUnlocking = false }
         do {
             let project = try Project(timerManager)
-            let tokens = try await authenticate(project, grant: "password", body: ["email": email, "password": password])
+            let data = try await send(project, "timer_unlock", body: ["p_pin": pin])
+            let reply = try JSONDecoder().decode(UnlockReply.self, from: data)
+            guard let token = reply.token else {
+                message = reply.explanation
+                return false
+            }
             // Sync may have been switched off while we waited.
             guard timerManager.remoteControlEnabled else { return false }
             stop()
-            self.email = email
-            UserDefaults.standard.set(email, forKey: "supabaseEmail")
-            TokenStore.save(tokens.refresh_token, for: project)
-            run(Session(
-                project: project,
-                refreshToken: tokens.refresh_token,
-                accessToken: tokens.access_token,
-                expiresAt: Date().addingTimeInterval(tokens.expires_in)
-            ))
+            TokenStore.save(token, for: project)
+            run(Session(project: project, token: token))
             return true
         } catch {
             message = Self.describe(error)
@@ -82,22 +78,20 @@ final class SupabaseSync: ObservableObject {
         }
     }
 
-    func signOut() async {
+    func lock() async {
         guard let session else { return }
         stop()
         TokenStore.delete(for: session.project)
-        message = "Signed out"
-        // Best effort: also ends the session on the server.
-        if !session.accessToken.isEmpty {
-            _ = try? await send(session.project, "auth/v1/logout?scope=local", body: Data("{}".utf8), token: session.accessToken)
-        }
+        message = "Enter your PIN to start syncing"
+        // Best effort: also forget this Mac on the server.
+        _ = try? await send(session.project, "timer_lock", body: ["p_token": session.token])
     }
 
     // MARK: - Sync Loop
 
     private func run(_ session: Session) {
         self.session = session
-        isSignedIn = true
+        isUnlocked = true
         message = "Connecting…"
         timerManager?.followsClock = true
         timerManager?.onLocalChange = { [weak self] in
@@ -135,10 +129,10 @@ final class SupabaseSync: ObservableObject {
             return .seconds(3)
         } catch {
             guard !Task.isCancelled else { return nil }
-            if case SyncError.signedOut = error {
+            if case SyncError.http(401, _) = error {
                 if let session { TokenStore.delete(for: session.project) }
                 stop()
-                message = "Your sign-in expired. Sign in again."
+                message = "Enter your PIN again to keep syncing"
                 return nil
             }
             setMessage(Self.describe(error))
@@ -193,58 +187,23 @@ final class SupabaseSync: ObservableObject {
     // MARK: - Requests
 
     private func call(_ function: String, body: [String: Any]) async throws -> TimerReply {
-        let data = try JSONSerialization.data(withJSONObject: body)
-        for attempt in 1...2 {
-            let session = try await freshSession(force: attempt == 2)
-            do {
-                let reply = try await send(session.project, "rest/v1/rpc/\(function)", body: data, token: session.accessToken)
-                return try JSONDecoder().decode(TimerReply.self, from: reply)
-            } catch SyncError.http(401, _) where attempt == 1 {
-                continue
-            }
-        }
-        throw SyncError.signedOut
+        guard let session else { throw CancellationError() }
+        let data = try await send(session.project, function, body: body.merging(["p_token": session.token]) { $1 })
+        return try JSONDecoder().decode(TimerReply.self, from: data)
     }
 
-    /// The current session, with its short-lived access token renewed if it's about to run out.
-    private func freshSession(force: Bool) async throws -> Session {
-        guard var session else { throw CancellationError() }
-        guard force || session.expiresAt.timeIntervalSinceNow < 60 else { return session }
-        do {
-            let tokens = try await authenticate(session.project, grant: "refresh_token", body: ["refresh_token": session.refreshToken])
-            // Signed out, or signed in again, while we waited.
-            guard self.session?.refreshToken == session.refreshToken else { throw CancellationError() }
-            session.refreshToken = tokens.refresh_token
-            session.accessToken = tokens.access_token
-            session.expiresAt = Date().addingTimeInterval(tokens.expires_in)
-            self.session = session
-            // Each refresh token works once, so the new one has to be kept.
-            TokenStore.save(tokens.refresh_token, for: session.project)
-            return session
-        } catch SyncError.http(let status, _) where [400, 401, 403].contains(status) {
-            throw SyncError.signedOut
-        }
-    }
-
-    private func authenticate(_ project: Project, grant: String, body: [String: String]) async throws -> Tokens {
-        let data = try await send(project, "auth/v1/token?grant_type=\(grant)", body: JSONEncoder().encode(body), token: nil)
-        return try JSONDecoder().decode(Tokens.self, from: data)
-    }
-
-    private func send(_ project: Project, _ path: String, body: Data, token: String?) async throws -> Data {
-        guard let url = URL(string: "\(project.url)/\(path)") else { throw SyncError.badURL }
+    private func send(_ project: Project, _ function: String, body: [String: Any]) async throws -> Data {
+        guard let url = URL(string: "\(project.url)/rest/v1/rpc/\(function)") else { throw SyncError.badURL }
         var request = URLRequest(url: url, timeoutInterval: 10)
         request.httpMethod = "POST"
-        request.httpBody = body
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(project.key, forHTTPHeaderField: "apikey")
-        if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
 
         let (data, response) = try await URLSession.shared.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {
-            let details = try? JSONDecoder().decode(ErrorReply.self, from: data)
-            throw SyncError.http(status, details?.msg ?? details?.message)
+            throw SyncError.http(status, (try? JSONDecoder().decode(ErrorReply.self, from: data))?.message)
         }
         return data
     }
@@ -295,7 +254,7 @@ private struct Project {
     init(_ timerManager: TimerManager) throws {
         var url = timerManager.supabaseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         while url.hasSuffix("/") { url.removeLast() }
-        // The password goes to this address, so insist on encryption except on this Mac.
+        // The PIN goes to this address, so insist on encryption except on this Mac.
         guard let parts = URLComponents(string: url), let host = parts.host, !host.isEmpty,
               parts.scheme == "https" || (parts.scheme == "http" && ["localhost", "127.0.0.1"].contains(host))
         else { throw SyncError.badURL }
@@ -306,19 +265,27 @@ private struct Project {
 
 private enum SyncError: Error {
     case badURL
-    case signedOut
     case http(Int, String?)
 }
 
 private struct ErrorReply: Decodable {
-    let msg: String?
     let message: String?
 }
 
-private struct Tokens: Decodable {
-    let access_token: String
-    let refresh_token: String
-    let expires_in: Double
+private struct UnlockReply: Decodable {
+    let token: String?
+    let error: String?
+    let retry_after: Double?
+
+    var explanation: String {
+        switch error {
+        case "no_pin": return "No PIN has been set in this project yet"
+        case "locked":
+            let minutes = Int(((retry_after ?? 60) / 60).rounded(.up))
+            return "Too many wrong tries. Try again in \(minutes) min."
+        default: return "Wrong PIN"
+        }
+    }
 }
 
 /// What the database functions return.
@@ -367,7 +334,7 @@ private struct TimerReply: Decodable {
     }
 }
 
-/// Keeps the sign-in in the Keychain, one per project.
+/// Keeps this Mac's token in the Keychain, one per project.
 private enum TokenStore {
     private static func query(_ project: Project) -> [String: Any] {
         [

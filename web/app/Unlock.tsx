@@ -1,9 +1,19 @@
 import { useState } from 'react'
 import type { SupabaseClient } from '@supabase/supabase-js'
 
-export default function Login({ supabase }: { supabase: SupabaseClient }) {
-  const [email, setEmail] = useState('')
-  const [password, setPassword] = useState('')
+interface Props {
+  supabase: SupabaseClient
+  onUnlock: (token: string) => void
+}
+
+function waitText(seconds: number) {
+  if (seconds < 90) return 'a minute'
+  if (seconds < 5400) return `${Math.ceil(seconds / 60)} minutes`
+  return `${Math.ceil(seconds / 3600)} hours`
+}
+
+export default function Unlock({ supabase, onUnlock }: Props) {
+  const [pin, setPin] = useState('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
 
@@ -11,12 +21,14 @@ export default function Login({ supabase }: { supabase: SupabaseClient }) {
     e.preventDefault()
     setLoading(true)
     setError('')
-    // On success the page notices the new session and shows the timer.
-    const { error } = await supabase.auth.signInWithPassword({ email, password })
-    if (error) {
-      setError(error.message)
-      setLoading(false)
-    }
+    const { data, error } = await supabase.rpc('timer_unlock', { p_pin: pin })
+    if (data?.token) return onUnlock(data.token)
+    setLoading(false)
+    setPin('')
+    if (error) setError('Can’t reach the timer. Check your connection.')
+    else if (data.error === 'locked') setError(`Too many wrong tries. Try again in ${waitText(data.retry_after)}.`)
+    else if (data.error === 'no_pin') setError('No PIN has been set up yet.')
+    else setError('Wrong PIN')
   }
 
   return (
@@ -24,31 +36,24 @@ export default function Login({ supabase }: { supabase: SupabaseClient }) {
       <div style={styles.card}>
         <div style={styles.heading}>
           <h1 style={styles.title}>Pomodoro</h1>
-          <p style={styles.subtitle}>Sign in to use your timer on this device.</p>
+          <p style={styles.subtitle}>Enter your PIN. This device will remember it.</p>
         </div>
         <form onSubmit={handleSubmit} style={styles.form}>
-          <label htmlFor="email" style={styles.label}>Email</label>
+          <label htmlFor="pin" style={styles.label}>PIN</label>
           <input
-            id="email"
-            type="email"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
+            id="pin"
+            type="password"
+            inputMode="numeric"
+            maxLength={12}
+            value={pin}
+            onChange={(e) => setPin(e.target.value.replace(/\D/g, ''))}
             style={styles.input}
             autoFocus
-            autoComplete="username"
-          />
-          <label htmlFor="password" style={{ ...styles.label, marginTop: 8 }}>Password</label>
-          <input
-            id="password"
-            type="password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            style={styles.input}
-            autoComplete="current-password"
+            autoComplete="off"
           />
           {error && <p role="alert" style={styles.error}>{error}</p>}
-          <button type="submit" disabled={loading || !email || !password} style={styles.button}>
-            {loading ? 'Signing in…' : 'Sign in'}
+          <button type="submit" disabled={loading || pin.length < 4} style={styles.button}>
+            {loading ? 'Checking…' : 'Unlock'}
           </button>
         </form>
       </div>

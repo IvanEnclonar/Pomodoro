@@ -44,23 +44,24 @@ open Pomodoro.app
 
 ## Sync Across Devices
 
-Optional. [Supabase](https://supabase.com) holds the timer and your sign-in, and [Vercel](https://vercel.com) serves the web page. Both have free plans that cover personal use.
+Optional. [Supabase](https://supabase.com) holds the timer, and [Vercel](https://vercel.com) serves the web page. Both have free plans that cover personal use. It's made for one person: you open the timer with a PIN, and there are no accounts.
 
 A running timer is stored as the time it ends, so it carries on with every device off. Focus history stays on the Mac: sessions that run while the Mac app is closed or asleep don't count toward your stats.
 
 ### 1. Set up Supabase
 
 1. Create a project at [supabase.com](https://supabase.com).
-2. Open the **SQL Editor**, paste in all of [`supabase/migrations/20261227000000_timers.sql`](supabase/migrations/20261227000000_timers.sql), and run it once.
-3. Under **Authentication → Users**, add a user with your email and a strong password, already confirmed.
-4. In the **Authentication** sign-in settings, turn off new sign-ups so nobody else can create an account.
-5. From the project's API settings, copy the **project URL** and the **publishable key** (called the **anon key** in older projects). Never use the secret or `service_role` key.
+2. Open the **SQL Editor** and run each file in [`supabase/migrations`](supabase/migrations) once, in order.
+3. Set your PIN (4 to 12 digits) by running this there too: `select pomodoro.set_pin('1234');`
+4. From the project's API settings, copy the **project URL** and the **publishable key** (called the **anon key** in older projects). Never use the secret or `service_role` key.
+
+Each device asks for the PIN once. After five wrong tries in a row, the PIN locks for a minute, then for longer each time, up to a day; devices you've already unlocked keep working. Run `set_pin` again to change the PIN, clear a lock, or disconnect every device. Don't commit your PIN.
 
 If you set up the earlier remote control version, its table can be changed by anyone who has your key. Once you've switched over, remove it with `drop table public.timer_state;`.
 
 ### 2. Connect the Mac app
 
-Rebuild the app, then open Settings (⌘,) → **Sync**, turn on **Sync across devices**, enter the URL and key, and sign in.
+Rebuild the app, then open Settings (⌘,) → **Sync**, turn on **Sync across devices**, and enter the URL, key and PIN.
 
 ### 3. Deploy the web page
 
@@ -99,7 +100,7 @@ Sources/Pomodoro/
 ├── SettingsView.swift     # Preferences: durations, sound, streak min, remove time, sync
 ├── MenuBarView.swift      # Menu bar label (live cycle mark + countdown) and popover
 ├── Paper.swift            # Warm "Paper" palette, type, and shared components
-├── SupabaseSync.swift     # Sign-in and two-way timer sync with Supabase via URLSession
+├── SupabaseSync.swift     # PIN unlock and two-way timer sync with Supabase via URLSession
 └── GlassEffect.swift      # macOS 26 glass / material view modifiers
 
 scripts/make_icon.swift    # Renders AppIcon.icns and the web icon (swift scripts/make_icon.swift)
@@ -109,7 +110,7 @@ supabase/migrations/       # Timer table, access rules and the functions that ch
 web/                       # Web timer (static Next.js page)
 ├── app/
 │   ├── page.tsx           # Timer screen
-│   └── Login.tsx          # Email and password sign-in
+│   └── Unlock.tsx         # PIN screen
 └── lib/
     ├── supabase.ts        # Supabase client
     ├── useTimer.ts        # Live timer state and commands

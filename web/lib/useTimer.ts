@@ -6,6 +6,7 @@ export type Action = 'start' | 'pause' | 'stop' | 'skip' | 'set_minutes'
 
 export interface Timer {
   accepted: boolean
+  channel: string
   revision: number
   status: 'stopped' | 'running' | 'paused'
   phase: Phase
@@ -18,9 +19,9 @@ export interface Timer {
 }
 
 // Live updates normally arrive at once. This catches anything missed while offline or asleep.
-const REFRESH_MS = 20_000
+const REFRESH_MS = 10_000
 
-export function useTimer(supabase: SupabaseClient, userId: string, onFinish: () => void) {
+export function useTimer(supabase: SupabaseClient, token: string, onFinish: () => void, onLocked: () => void) {
   const [timer, setTimer] = useState<Timer | null>(null)
   const [remaining, setRemaining] = useState(0)
   const [pending, setPending] = useState(false)
@@ -32,6 +33,8 @@ export function useTimer(supabase: SupabaseClient, userId: string, onFinish: () 
   const remeasure = useRef(false)
   const finish = useRef(onFinish)
   finish.current = onFinish
+  const locked = useRef(onLocked)
+  locked.current = onLocked
 
   const show = useCallback(() => {
     const t = latest.current
@@ -45,8 +48,10 @@ export function useTimer(supabase: SupabaseClient, userId: string, onFinish: () 
 
   const call = useCallback(
     async (fn: string, args?: Record<string, unknown>) => {
-      const { data, error } = await supabase.rpc(fn, args)
+      const { data, error } = await supabase.rpc(fn, { p_token: token, ...args })
       if (error) {
+        // The PIN was changed, or this device was locked.
+        if (error.code === 'PT401') return locked.current()
         setError(
           error.code === 'PGRST202'
             ? 'The timer isn’t set up in this Supabase project. Run the setup SQL.'
@@ -73,7 +78,7 @@ export function useTimer(supabase: SupabaseClient, userId: string, onFinish: () 
       show()
       if (ended) finish.current()
     },
-    [supabase, show],
+    [supabase, token, show],
   )
 
   const refresh = useCallback(() => call('timer_get'), [call])
@@ -94,14 +99,6 @@ export function useTimer(supabase: SupabaseClient, userId: string, onFinish: () 
 
   useEffect(() => {
     refresh()
-    const channel = supabase
-      .channel('timer')
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'timers', filter: `user_id=eq.${userId}` },
-        refresh,
-      )
-      .subscribe()
     const poll = setInterval(refresh, REFRESH_MS)
     const onVisible = () => {
       if (document.visibilityState !== 'visible') return
@@ -112,12 +109,21 @@ export function useTimer(supabase: SupabaseClient, userId: string, onFinish: () 
     document.addEventListener('visibilitychange', onVisible)
     window.addEventListener('online', refresh)
     return () => {
-      supabase.removeChannel(channel)
       clearInterval(poll)
       document.removeEventListener('visibilitychange', onVisible)
       window.removeEventListener('online', refresh)
     }
-  }, [supabase, userId, refresh])
+  }, [refresh])
+
+  // Live updates: the message only says that something changed.
+  const channelName = timer?.channel
+  useEffect(() => {
+    if (!channelName) return
+    const channel = supabase.channel(channelName).on('broadcast', { event: 'changed' }, refresh).subscribe()
+    return () => {
+      supabase.removeChannel(channel)
+    }
+  }, [supabase, channelName, refresh])
 
   // Count down, and ask the server to move on when the session is over.
   useEffect(() => {

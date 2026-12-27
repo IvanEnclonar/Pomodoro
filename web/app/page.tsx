@@ -1,8 +1,8 @@
 'use client'
 
 import { useEffect, useState } from 'react'
-import type { Session, SupabaseClient } from '@supabase/supabase-js'
-import Login from './Login'
+import type { SupabaseClient } from '@supabase/supabase-js'
+import Unlock from './Unlock'
 import { supabase } from '@/lib/supabase'
 import { playChime, unlockChime } from '@/lib/chime'
 import { useTimer, type Action, type Phase, type Timer } from '@/lib/useTimer'
@@ -50,16 +50,23 @@ function phaseMinutes(timer: Timer) {
   return timer.long_break_minutes
 }
 
-export default function Page() {
-  // undefined until we know whether there's a saved sign-in
-  const [session, setSession] = useState<Session | null | undefined>(undefined)
+const TOKEN_KEY = 'pomodoro-token'
 
-  useEffect(() => {
-    if (!supabase) return
-    // Also reports the saved session as soon as it's subscribed.
-    const { data } = supabase.auth.onAuthStateChange((_event, session) => setSession(session))
-    return () => data.subscription.unsubscribe()
-  }, [])
+export default function Page() {
+  // undefined until we've looked for one saved on this device
+  const [token, setToken] = useState<string | null | undefined>(undefined)
+
+  useEffect(() => setToken(localStorage.getItem(TOKEN_KEY)), [])
+
+  function unlock(token: string) {
+    localStorage.setItem(TOKEN_KEY, token)
+    setToken(token)
+  }
+
+  function forget() {
+    localStorage.removeItem(TOKEN_KEY)
+    setToken(null)
+  }
 
   if (!supabase) {
     return (
@@ -68,9 +75,9 @@ export default function Page() {
       </Message>
     )
   }
-  if (session === undefined) return <Message>Connecting…</Message>
-  if (session === null) return <Login supabase={supabase} />
-  return <TimerScreen key={session.user.id} supabase={supabase} userId={session.user.id} />
+  if (token === undefined) return <Message>Connecting…</Message>
+  if (token === null) return <Unlock supabase={supabase} onUnlock={unlock} />
+  return <TimerScreen supabase={supabase} token={token} onLock={forget} />
 }
 
 function Message({ children }: { children: React.ReactNode }) {
@@ -82,16 +89,27 @@ function Message({ children }: { children: React.ReactNode }) {
   )
 }
 
-function TimerScreen({ supabase, userId }: { supabase: SupabaseClient; userId: string }) {
-  const { timer, remaining, pending, error, send } = useTimer(supabase, userId, playChime)
+interface TimerScreenProps {
+  supabase: SupabaseClient
+  token: string
+  onLock: () => void
+}
+
+function TimerScreen({ supabase, token, onLock }: TimerScreenProps) {
+  const { timer, remaining, pending, error, send } = useTimer(supabase, token, playChime, onLock)
 
   const title = timer && timer.status !== 'stopped' ? `${formatTime(remaining)} · ${LABELS[timer.phase]}` : 'Pomodoro'
   useEffect(() => {
     document.title = title
+    return () => {
+      document.title = 'Pomodoro'
+    }
   }, [title])
 
-  // Only this device: the default would sign out every device.
-  const signOut = () => supabase.auth.signOut({ scope: 'local' })
+  async function lock() {
+    await supabase.rpc('timer_lock', { p_token: token })
+    onLock()
+  }
 
   if (!timer) {
     return (
@@ -100,7 +118,7 @@ function TimerScreen({ supabase, userId }: { supabase: SupabaseClient; userId: s
         {error && (
           <>
             {' '}
-            <button onClick={signOut} style={styles.link}>Sign out</button>
+            <button onClick={lock} style={styles.link}>Lock</button>
           </>
         )}
       </Message>
@@ -122,7 +140,7 @@ function TimerScreen({ supabase, userId }: { supabase: SupabaseClient; userId: s
     <main style={styles.screen}>
       <header style={styles.header}>
         <h1 style={styles.brand}>Pomodoro</h1>
-        <button onClick={signOut} style={styles.link}>Sign out</button>
+        <button onClick={lock} style={styles.link}>Lock</button>
       </header>
 
       <section style={styles.center}>

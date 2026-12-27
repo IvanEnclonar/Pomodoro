@@ -8,8 +8,7 @@ struct SettingsView: View {
     @AppStorage(PaperTheme.appearanceKey) private var appearance: PaperAppearance = .system
     @Environment(\.paperTheme) private var theme
     @ObservedObject private var sync = SupabaseSync.shared
-    @State private var email = SupabaseSync.shared.email
-    @State private var password = ""
+    @State private var pin = ""
     @State private var isRemovingTime = false
     /// The last time removed by hand, while its undo toast is showing.
     @State private var removedTime: LoggedTime?
@@ -137,13 +136,13 @@ struct SettingsView: View {
                 }
                 if timerManager.remoteControlEnabled {
                     Hairline()
-                    if sync.isSignedIn {
-                        SettingsRow(title: sync.email, detail: sync.message) {
-                            Button("Sign out") { Task { await sync.signOut() } }
+                    if sync.isUnlocked {
+                        SettingsRow(title: "This Mac is connected", detail: sync.message) {
+                            Button("Disconnect") { Task { await sync.lock() } }
                                 .buttonStyle(PaperButtonStyle(prominence: .secondary, height: 32, fontSize: 13, cornerRadius: 8))
                         }
                     } else {
-                        signInForm
+                        unlockForm
                     }
                 }
             }
@@ -153,7 +152,7 @@ struct SettingsView: View {
         .padding(.bottom, 28)
     }
 
-    private var signInForm: some View {
+    private var unlockForm: some View {
         VStack(alignment: .leading, spacing: 12) {
             field("Project URL") {
                 TextField("Project URL", text: $timerManager.supabaseUrl, prompt: Text(verbatim: "https://your-project.supabase.co"))
@@ -161,14 +160,9 @@ struct SettingsView: View {
             field("Publishable key") {
                 TextField("Publishable key", text: $timerManager.supabaseKey, prompt: Text("Paste the publishable (or anon) key"))
             }
-            field("Email") {
-                TextField("Email", text: $email)
-                    .textContentType(.username)
-            }
-            field("Password") {
-                SecureField("Password", text: $password)
-                    .textContentType(.password)
-                    .onSubmit(signIn)
+            field("PIN") {
+                SecureField("PIN", text: $pin)
+                    .onSubmit(unlock)
             }
             HStack(spacing: 12) {
                 Text(sync.message)
@@ -176,24 +170,23 @@ struct SettingsView: View {
                     .foregroundStyle(Paper.textMuted)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
-                Button(sync.isSigningIn ? "Signing in…" : "Sign in", action: signIn)
+                Button(sync.isUnlocking ? "Connecting…" : "Connect", action: unlock)
                     .buttonStyle(PaperButtonStyle(prominence: .secondary, height: 32, fontSize: 13, cornerRadius: 8))
-                    .disabled(!canSignIn)
+                    .disabled(!canUnlock)
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
     }
 
-    private var canSignIn: Bool {
-        !sync.isSigningIn && !timerManager.supabaseUrl.isEmpty && !timerManager.supabaseKey.isEmpty
-            && !email.isEmpty && !password.isEmpty
+    private var canUnlock: Bool {
+        !sync.isUnlocking && !timerManager.supabaseUrl.isEmpty && !timerManager.supabaseKey.isEmpty && !pin.isEmpty
     }
 
-    private func signIn() {
-        guard canSignIn else { return }
+    private func unlock() {
+        guard canUnlock else { return }
         Task {
-            if await sync.signIn(email: email, password: password) { password = "" }
+            if await sync.unlock(pin: pin) { pin = "" }
         }
     }
 
