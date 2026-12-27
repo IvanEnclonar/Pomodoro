@@ -96,9 +96,20 @@ class TimerManager: ObservableObject {
     private var endsAt: Date?
     var followsClock = false {
         didSet {
-            guard followsClock != oldValue, timerState == .running else { return }
+            guard followsClock != oldValue else { return }
+            if followsClock { collectUnsyncedFocus() }
+            guard timerState == .running else { return }
             endsAt = followsClock ? Date().addingTimeInterval(Double(timeRemaining)) : nil
+            // Time up to now is already in the history.
+            focusStartedAt = followsClock && sessionState == .focus ? Date() : nil
         }
+    }
+
+    /// When the running focus session started or resumed. Only set while syncing.
+    private(set) var focusStartedAt: Date?
+    /// Focus time the server doesn't have yet. Only added to while syncing.
+    private(set) var pendingFocus: FocusLog = Stored.read("pendingFocus") ?? FocusLog() {
+        didSet { Stored.write(pendingFocus, "pendingFocus") }
     }
     
     var progress: Double {
@@ -136,6 +147,7 @@ class TimerManager: ObservableObject {
         }
         timerState = .running
         endsAt = followsClock ? Date().addingTimeInterval(Double(timeRemaining)) : nil
+        focusStartedAt = followsClock && sessionState == .focus ? Date() : nil
         startTicking()
         onLocalChange?()
     }
@@ -155,6 +167,7 @@ class TimerManager: ObservableObject {
     }
     
     func pause() {
+        closeFocusSpan()
         timerState = .paused
         endsAt = nil
         timer?.cancel()
@@ -162,6 +175,7 @@ class TimerManager: ObservableObject {
     }
     
     func stop() {
+        closeFocusSpan()
         timerState = .stopped
         endsAt = nil
         timer?.cancel()
@@ -182,11 +196,13 @@ class TimerManager: ObservableObject {
             focusTimeToday += 1
             // Also update today's live history so the chart is real-time
             updateTodayHistoryLive()
+            if followsClock { markTodaySynced() }
         }
         
         if let endsAt {
             timeRemaining = max(0, Int(endsAt.timeIntervalSinceNow.rounded()))
             if timeRemaining == 0 {
+                if sessionState == .focus { pendingFocus.completed.append(endsAt) }
                 announceCompletion()
                 nextSession()
             }
@@ -277,6 +293,12 @@ class TimerManager: ObservableObject {
         pruneOldHistory()
         if let encoded = try? JSONEncoder().encode(weeklyHistory) {
             weeklyFocusHistoryData = encoded
+        }
+        if followsClock {
+            var synced: SyncedFocus = Stored.read("syncedFocus") ?? SyncedFocus()
+            synced.days = weeklyHistory
+            Stored.write(synced, "syncedFocus")
+            markTodaySynced()
         }
     }
     
@@ -409,11 +431,15 @@ extension TimerManager {
     /// Adds focus time to a day, today by default. Pass a negative amount to take it back.
     func addFocusTime(_ seconds: Int, on date: Date = Date()) {
         checkAndUpdateDailyReset()
-        let total = max(0, focusTime(on: date) + seconds)
+        let before = focusTime(on: date)
+        let total = max(0, before + seconds)
         // Today's total is kept separately and copied into the history on every tick.
         if Calendar.current.isDateInToday(date) { focusTimeToday = total }
-        weeklyHistory[dateFormatter().string(from: date)] = total
+        let day = dateFormatter().string(from: date)
+        weeklyHistory[day] = total
+        if followsClock { pendingFocus.entries.append(.init(day: day, seconds: total - before)) }
         saveWeeklyHistory()
+        onLocalChange?()
     }
 }
 
@@ -451,6 +477,7 @@ struct SharedTimer: Equatable {
     var shortBreakMinutes: Int
     var longBreakMinutes: Int
     var autoStartBreaks: Bool
+    var streakMinutes: Int
 }
 
 extension TimerManager {
@@ -464,12 +491,15 @@ extension TimerManager {
             focusMinutes: focusDurationMinutes,
             shortBreakMinutes: shortBreakDurationMinutes,
             longBreakMinutes: longBreakDurationMinutes,
-            autoStartBreaks: autoStartBreaks
+            autoStartBreaks: autoStartBreaks,
+            streakMinutes: streakMinMinutes
         )
     }
 
-    /// Switches to the state another device left the timer in.
-    func adopt(_ new: SharedTimer) {
+    /// Switches to the state another device left the timer in. `focusStart` is when its
+    /// focus session started. Pass `keepSpan` when the server may not know about the
+    /// session that was running here.
+    func adopt(_ new: SharedTimer, focusStart: Date?, keepSpan: Bool) {
         checkAndUpdateDailyReset()
         // Another device can report the end of a session just before our own tick does.
         let justEnded = timerState == .running && new.session != sessionState
@@ -480,6 +510,11 @@ extension TimerManager {
         if shortBreakDurationMinutes != new.shortBreakMinutes { shortBreakDurationMinutes = new.shortBreakMinutes }
         if longBreakDurationMinutes != new.longBreakMinutes { longBreakDurationMinutes = new.longBreakMinutes }
         if autoStartBreaks != new.autoStartBreaks { autoStartBreaks = new.autoStartBreaks }
+        if streakMinMinutes != new.streakMinutes { streakMinMinutes = new.streakMinutes }
+
+        if !keepSpan { focusStartedAt = nil }
+        closeFocusSpan()
+        focusStartedAt = focusStart
 
         timer?.cancel()
         sessionState = new.session
@@ -493,5 +528,99 @@ extension TimerManager {
             timeRemaining = new.remaining
             saveWeeklyHistory()
         }
+    }
+}
+
+extension TimerManager {
+    /// Puts back this Mac's durations and other shared settings, so they get sent.
+    func keepSettings(from old: SharedTimer) {
+        focusDurationMinutes = old.focusMinutes
+        shortBreakDurationMinutes = old.shortBreakMinutes
+        longBreakDurationMinutes = old.longBreakMinutes
+        autoStartBreaks = old.autoStartBreaks
+        streakMinMinutes = old.streakMinutes
+        updateTimeForCurrentSettings()
+    }
+}
+
+// MARK: - Shared Focus History
+
+extension TimerManager {
+    var todayKey: String { dateFormatter().string(from: Date()) }
+
+    /// Records the focus time since the session started or resumed.
+    private func closeFocusSpan() {
+        guard let start = focusStartedAt else { return }
+        focusStartedAt = nil
+        let end = min(Date(), endsAt ?? .distantFuture)
+        if end > start { pendingFocus.spans.append(.init(start: start, end: end)) }
+        markTodaySynced()
+    }
+
+    private func markTodaySynced() {
+        let span = focusStartedAt.map { FocusLog.Span(start: $0, end: Date()) }
+        Stored.write(SyncedToday(day: todayKey, seconds: focusTimeToday, sessions: sessionsCompletedToday, span: span), "syncedToday")
+    }
+
+    /// Queues whatever was recorded while sync was off. The first time, that's everything.
+    private func collectUnsyncedFocus() {
+        let synced: SyncedFocus = Stored.read("syncedFocus") ?? SyncedFocus()
+        let today: SyncedToday = Stored.read("syncedToday") ?? SyncedToday()
+        var known = synced.days
+        if !today.day.isEmpty { known[today.day] = today.seconds }
+        if let span = today.span, span.end > span.start { pendingFocus.spans.append(span) }
+        queueHistory(besides: known, sessions: today.day == todayKey ? today.sessions : 0)
+        saveWeeklyHistory()
+    }
+
+    private func queueHistory(besides known: [String: Int], sessions: Int) {
+        for (day, seconds) in weeklyHistory {
+            let new = seconds - (known[day] ?? 0)
+            let newSessions = day == todayKey ? max(0, sessionsCompletedToday - sessions) : 0
+            if new != 0 || newSessions > 0 {
+                pendingFocus.entries.append(.init(day: day, seconds: new, sessions: newSessions))
+            }
+        }
+    }
+
+    /// Call with the server's history ID before exchanging focus time. Returns whether this
+    /// Mac hasn't synced with that history before.
+    func link(historyID: String) -> Bool {
+        var synced: SyncedFocus = Stored.read("syncedFocus") ?? SyncedFocus()
+        guard synced.historyID != historyID else { return false }
+        if synced.historyID != nil {
+            // A different project, so it has none of this Mac's history.
+            pendingFocus = FocusLog()
+            queueHistory(besides: [:], sessions: 0)
+            if focusStartedAt != nil { focusStartedAt = Date() }
+        }
+        synced.historyID = historyID
+        Stored.write(synced, "syncedFocus")
+        return true
+    }
+
+    func confirmSent(_ sent: FocusLog) {
+        pendingFocus.removeSent(sent)
+    }
+
+    /// Replaces the history with the server's, plus the session running now.
+    func applyHistory(_ days: [String: Int], sessionsToday: Int) {
+        // Anything still waiting would vanish until the next exchange.
+        guard pendingFocus.isEmpty else { return }
+        var history = days
+        if let start = focusStartedAt {
+            let now = Date()
+            let midnight = Calendar.current.startOfDay(for: now)
+            history[todayKey, default: 0] += Int(now.timeIntervalSince(max(start, midnight)))
+            if start < midnight {
+                history[dateFormatter().string(from: start), default: 0] += Int(midnight.timeIntervalSince(start))
+            }
+        }
+        focusTimeToday = history[todayKey] ?? 0
+        history[todayKey] = focusTimeToday
+        sessionsCompletedToday = sessionsToday
+        lastActiveDate = Date().timeIntervalSince1970
+        weeklyHistory = history
+        saveWeeklyHistory()
     }
 }

@@ -22,6 +22,14 @@ final class SupabaseSync: ObservableObject {
     /// The last state both sides agreed on, and the server's number for it.
     private var agreed: (timer: SharedTimer, revision: Int)?
 
+    /// The server's number for the newest focus history, and the one shown here.
+    private var newestHistory = 0
+    private var shownHistory: (revision: Int, day: String)?
+    /// Whether we've checked which history this project holds since connecting.
+    private var isLinked = false
+    /// Whether this is the first time this Mac syncs with this project.
+    private var isFirstLink = false
+
     /// `token` is what the server gave this Mac in return for the PIN.
     private struct Session {
         let project: Project
@@ -48,6 +56,9 @@ final class SupabaseSync: ObservableObject {
         loop = nil
         session = nil
         agreed = nil
+        shownHistory = nil
+        isLinked = false
+        isFirstLink = false
         isUnlocked = false
         timerManager?.onLocalChange = nil
         timerManager?.followsClock = false
@@ -116,13 +127,22 @@ final class SupabaseSync: ObservableObject {
     private func step() async -> Duration? {
         guard let timerManager else { return nil }
         do {
+            if !isLinked {
+                let history = try await history()
+                guard !Task.isCancelled else { return nil }
+                isFirstLink = timerManager.link(historyID: history.history_id)
+                isLinked = true
+            }
             if let agreed, timerManager.shared != agreed.timer {
                 try await push(timerManager, from: agreed.revision)
             } else {
                 try await pull(timerManager)
             }
             guard !Task.isCancelled else { return nil }
+            try await syncHistory(timerManager)
+            guard !Task.isCancelled else { return nil }
             setMessage("Synced")
+            if !timerManager.pendingFocus.isEmpty { return .zero }
             // Something changed while we were waiting for the reply: send it straight away.
             // Not during an open session, when the timer is set aside and may stay different.
             if let agreed, timerManager.shared != agreed.timer, !timerManager.isOpenSession { return .zero }
@@ -151,18 +171,21 @@ final class SupabaseSync: ObservableObject {
             if reply.revision == 0 || (timerManager.timerState != .stopped && timer.state == .stopped) {
                 self.agreed = (timer, reply.revision)
             } else {
-                try adopt(reply, timerManager)
+                let mine = timerManager.shared
+                try adopt(reply, timerManager, keepSpan: false)
+                // The Mac is where the settings were chosen, so keep them the first time.
+                if isFirstLink { timerManager.keepSettings(from: mine) }
             }
             return
         }
         // If the user did something meanwhile, leave it: the next step sends it.
         guard reply.revision != agreed.revision, timerManager.shared == before else { return }
-        try adopt(reply, timerManager)
+        try adopt(reply, timerManager, keepSpan: false)
     }
 
     private func push(_ timerManager: TimerManager, from revision: Int) async throws {
         let sent = timerManager.shared
-        let reply = try await call("timer_put", body: ["p_state": Self.encode(sent), "p_revision": revision])
+        let reply = try await call("timer_put", body: ["p_state": Self.encode(sent, focusStart: timerManager.focusStartedAt), "p_revision": revision])
         guard !Task.isCancelled else { return }
 
         let result = try reply.timer()
@@ -170,14 +193,45 @@ final class SupabaseSync: ObservableObject {
             agreed = (sent, reply.revision)
         } else if !timerManager.isOpenSession {
             // Another device got there first, or the session ended on the way.
-            try adopt(reply, timerManager)
+            try adopt(reply, timerManager, keepSpan: true)
         }
     }
 
-    private func adopt(_ reply: TimerReply, _ timerManager: TimerManager) throws {
+    private func adopt(_ reply: TimerReply, _ timerManager: TimerManager, keepSpan: Bool) throws {
         let timer = try reply.timer()
-        timerManager.adopt(timer)
+        timerManager.adopt(timer, focusStart: reply.focusStart, keepSpan: keepSpan)
         agreed = (timer, reply.revision)
+        // The running session may have moved into the history, so count again.
+        shownHistory = nil
+    }
+
+    /// Sends focus time recorded here, then shows the shared history if it changed.
+    private func syncHistory(_ timerManager: TimerManager) async throws {
+        let pending = timerManager.pendingFocus
+        if !pending.isEmpty {
+            _ = try await request("focus_log", body: [
+                "p_entries": pending.entries.map {
+                    ["id": $0.id.uuidString, "day": $0.day, "seconds": $0.seconds, "sessions": $0.sessions]
+                },
+                "p_spans": pending.spans.map {
+                    ["started_ago": -$0.start.timeIntervalSinceNow, "ended_ago": -$0.end.timeIntervalSinceNow]
+                },
+                "p_completed": pending.completed.map { -$0.timeIntervalSinceNow },
+            ])
+            timerManager.confirmSent(pending)
+        } else if let shownHistory, shownHistory == (newestHistory, timerManager.todayKey) {
+            return
+        }
+        let history = try await history()
+        guard !Task.isCancelled, timerManager.pendingFocus.isEmpty else { return }
+        timerManager.applyHistory(history.days, sessionsToday: history.sessions_today)
+        newestHistory = history.focus_revision
+        shownHistory = (history.focus_revision, timerManager.todayKey)
+    }
+
+    private func history() async throws -> HistoryReply {
+        let data = try await request("focus_get", body: ["p_zone": TimeZone.current.identifier])
+        return try JSONDecoder().decode(HistoryReply.self, from: data)
     }
 
     private func setMessage(_ text: String) {
@@ -187,9 +241,14 @@ final class SupabaseSync: ObservableObject {
     // MARK: - Requests
 
     private func call(_ function: String, body: [String: Any]) async throws -> TimerReply {
+        let reply = try JSONDecoder().decode(TimerReply.self, from: await request(function, body: body))
+        newestHistory = reply.focus_revision
+        return reply
+    }
+
+    private func request(_ function: String, body: [String: Any]) async throws -> Data {
         guard let session else { throw CancellationError() }
-        let data = try await send(session.project, function, body: body.merging(["p_token": session.token]) { $1 })
-        return try JSONDecoder().decode(TimerReply.self, from: data)
+        return try await send(session.project, function, body: body.merging(["p_token": session.token]) { $1 })
     }
 
     private func send(_ project: Project, _ function: String, body: [String: Any]) async throws -> Data {
@@ -208,7 +267,7 @@ final class SupabaseSync: ObservableObject {
         return data
     }
 
-    private static func encode(_ timer: SharedTimer) -> [String: Any] {
+    private static func encode(_ timer: SharedTimer, focusStart: Date?) -> [String: Any] {
         let status: String
         switch timer.state {
         case .running: status = "running"
@@ -224,7 +283,9 @@ final class SupabaseSync: ObservableObject {
             "short_break_minutes": timer.shortBreakMinutes,
             "long_break_minutes": timer.longBreakMinutes,
             "auto_start_breaks": timer.autoStartBreaks,
+            "streak_minutes": timer.streakMinutes,
         ]
+        if let focusStart { fields["focus_elapsed"] = max(0, -focusStart.timeIntervalSinceNow) }
         if let endsAt = timer.endsAt { fields["seconds_left"] = endsAt.timeIntervalSinceNow }
         return fields
     }
@@ -234,7 +295,7 @@ final class SupabaseSync: ObservableObject {
         case SyncError.badURL:
             return "Enter the project URL, starting with https://"
         case SyncError.http(404, _):
-            return "The timer isn't set up in this project. Run the setup SQL."
+            return "This project needs the latest setup SQL"
         case SyncError.http(let status, let details):
             return details ?? "Supabase returned an error (\(status))"
         case is URLError:
@@ -301,13 +362,19 @@ private struct TimerReply: Decodable {
     let short_break_minutes: Int
     let long_break_minutes: Int
     let auto_start_breaks: Bool
+    let streak_minutes: Int
+    let focus_revision: Int
+    let focus_elapsed: Double?
     /// `seconds_left` counts from when the reply arrived.
     private let received = Date()
 
     private enum CodingKeys: String, CodingKey {
         case accepted, revision, status, phase, session_count, remaining_seconds, seconds_left
         case focus_minutes, short_break_minutes, long_break_minutes, auto_start_breaks
+        case streak_minutes, focus_revision, focus_elapsed
     }
+
+    var focusStart: Date? { focus_elapsed.map { received.addingTimeInterval(-$0) } }
 
     func timer() throws -> SharedTimer {
         let state: TimerState
@@ -329,9 +396,17 @@ private struct TimerReply: Decodable {
             focusMinutes: focus_minutes,
             shortBreakMinutes: short_break_minutes,
             longBreakMinutes: long_break_minutes,
-            autoStartBreaks: auto_start_breaks
+            autoStartBreaks: auto_start_breaks,
+            streakMinutes: streak_minutes
         )
     }
+}
+
+private struct HistoryReply: Decodable {
+    let history_id: String
+    let focus_revision: Int
+    let days: [String: Int]
+    let sessions_today: Int
 }
 
 /// Keeps this Mac's token in the Keychain, one per project.

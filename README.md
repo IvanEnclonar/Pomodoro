@@ -15,7 +15,7 @@ A minimal, native macOS Pomodoro Timer that lives in your menu bar. Built with S
 - **🎨 Appearance** — Pick an accent color (Clay, Fig, Kraft, Aqua, Violet, Graphite) and a display font (Serif, Sans, Rounded, Mono); changes apply instantly
 - **🖥 Menu Bar App** — Lives in the menu bar with a live countdown and a mark showing where you are in the four-session round; click it for controls and today's stats. No Dock icon
 - **💾 Persistent Stats** — 365 days of focus history saved via UserDefaults
-- **📱 Sync Across Devices** — Use the same timer on your Mac, phone and any browser, even while the Mac is off
+- **📱 Sync Across Devices** — A web app with the same timer, dashboard and settings as the Mac app, sharing one timer and one focus history, even while the Mac is off
 
 ## Build & Run
 
@@ -46,7 +46,7 @@ open Pomodoro.app
 
 Optional. [Supabase](https://supabase.com) holds the timer, and [Vercel](https://vercel.com) serves the web page. Both have free plans that cover personal use. It's made for one person: you open the timer with a PIN, and there are no accounts.
 
-A running timer is stored as the time it ends, so it carries on with every device off. Focus history stays on the Mac: sessions that run while the Mac app is closed or asleep don't count toward your stats.
+A running timer is stored as the time it ends, so it carries on with every device off. Focus time is shared too: each stretch counts once, however many devices saw it. The first time a Mac connects, it adds its existing history and passes on its durations and streak minimum.
 
 ### 1. Set up Supabase
 
@@ -85,7 +85,9 @@ Then on Vercel:
 
 ### Good to know
 
-- The page chimes when a session ends while it's open. It can't ring while your phone is locked.
+- Durations, auto-start and the streak minimum are shared. Theme, accent color, font and sound are chosen per device.
+- An open session (tracking without a timer) belongs to the device it was started on.
+- The page plays a sound when a session ends while it's open. It can't ring while your phone is locked.
 - Supabase pauses free projects after a week without use. Resume it from the Supabase dashboard.
 
 ## Project Structure
@@ -97,6 +99,7 @@ Sources/Pomodoro/
 ├── ContentView.swift      # Main window: Timer / Dashboard switcher and timer screen
 ├── StatsView.swift        # Dashboard: stats, weekly chart, heatmap
 ├── LogTimeView.swift      # Popover for adding or removing a day's focus time by hand
+├── FocusHistory.swift     # Focus time waiting to be synced
 ├── SettingsView.swift     # Preferences: durations, sound, streak min, remove time, sync
 ├── MenuBarView.swift      # Menu bar label (live cycle mark + countdown) and popover
 ├── Paper.swift            # Warm "Paper" palette, type, and shared components
@@ -107,14 +110,17 @@ scripts/make_icon.swift    # Renders AppIcon.icns and the web icon (swift script
 
 supabase/migrations/       # Timer table, access rules and the functions that change it
 
-web/                       # Web timer (static Next.js page)
+web/                       # Web version of the app (static Next.js page)
 ├── app/
-│   ├── page.tsx           # Timer screen
-│   └── Unlock.tsx         # PIN screen
-└── lib/
-    ├── supabase.ts        # Supabase client
-    ├── useTimer.ts        # Live timer state and commands
-    └── chime.ts           # End-of-session sound
+│   ├── page.tsx           # Frame: PIN check, Timer / Dashboard switcher
+│   ├── TimerView.tsx      # Cycle ring, timer and open session
+│   ├── Dashboard.tsx      # Today, weekly chart, heatmap
+│   ├── LogTime.tsx        # Adding or removing a day's focus time
+│   ├── Settings.tsx       # Preferences
+│   ├── Unlock.tsx         # PIN screen
+│   ├── ui.tsx             # Shared controls and icons
+│   └── globals.css        # "Paper" palette and layout, matching Paper.swift
+└── lib/                   # Shared timer and history, open session, sounds, preferences
 ```
 
 ## License
