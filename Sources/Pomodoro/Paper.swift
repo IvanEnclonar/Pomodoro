@@ -314,13 +314,13 @@ struct OpenSessionLabel: View {
 }
 
 /// "Added 12 min to today · Undo"
-struct OpenSessionToastView: View {
-    let toast: OpenSessionToast
+struct UndoToastView: View {
+    let message: String
     let undo: () -> Void
 
     var body: some View {
         HStack(spacing: 12) {
-            Text(toast.message)
+            Text(message)
             Button("Undo", action: undo)
                 .buttonStyle(.plain)
                 .fontWeight(.medium)

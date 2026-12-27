@@ -7,8 +7,45 @@ struct SettingsView: View {
     @AppStorage(PaperTheme.fontKey) private var displayFont: PaperFont = .serif
     @AppStorage(PaperTheme.appearanceKey) private var appearance: PaperAppearance = .system
     @Environment(\.paperTheme) private var theme
+    @ObservedObject private var sync = SupabaseSync.shared
+    @State private var pin = ""
+    @State private var isRemovingTime = false
+    /// The last time removed by hand, while its undo toast is showing.
+    @State private var removedTime: LoggedTime?
+    /// Starts at the limit so the window is placed with room for it, then shrinks to fit.
+    @State private var contentHeight: CGFloat = .infinity
+
+    /// As tall as its content, up to what fits on screen below the title bar; then it scrolls.
+    private var windowHeight: CGFloat {
+        min(contentHeight, (NSScreen.main?.visibleFrame.height ?? 800) - 60)
+    }
 
     var body: some View {
+        ScrollView {
+            settings
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
+        }
+        .scrollIndicators(.never)
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(width: 520, height: windowHeight)
+        // The toolbar has no background, so stop the content at its edge as the dashboard does.
+        .clipped()
+        .loggedTimeToast($removedTime, timerManager: timerManager)
+        .foregroundStyle(Paper.text)
+        .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+        .containerBackground(Paper.background, for: .window)
+        .onChange(of: timerManager.focusDurationMinutes) { _, _ in
+            timerManager.updateTimeForCurrentSettings()
+        }
+        .onChange(of: timerManager.shortBreakDurationMinutes) { _, _ in
+            timerManager.updateTimeForCurrentSettings()
+        }
+        .onChange(of: timerManager.longBreakDurationMinutes) { _, _ in
+            timerManager.updateTimeForCurrentSettings()
+        }
+    }
+
+    private var settings: some View {
         VStack(alignment: .leading, spacing: 20) {
             section("Appearance") {
                 SettingsRow(title: "Theme", detail: "Light, dark, or match macOS") {
@@ -82,54 +119,74 @@ struct SettingsView: View {
                 }
             }
 
-            section("Remote control") {
-                SettingsRow(title: "Control from your phone", detail: "Start, pause and skip through Supabase") {
-                    paperSwitch("Control from your phone", isOn: $timerManager.remoteControlEnabled)
+            section("Focus history") {
+                SettingsRow(title: "Remove time", detail: "Correct a day in the last 30 that has too much") {
+                    Button("Remove…") { isRemovingTime = true }
+                        .buttonStyle(PaperButtonStyle(prominence: .secondary, height: 32, fontSize: 13, cornerRadius: 8))
+                        .disabled(LogTimeView.daysWithTime(timerManager).isEmpty)
+                        .popover(isPresented: $isRemovingTime, arrowEdge: .bottom) {
+                            LogTimeView(timerManager: timerManager, mode: .remove) { removedTime = $0 }
+                        }
                 }
-                Hairline()
-                VStack(alignment: .leading, spacing: 12) {
-                    field("Project URL") {
-                        TextField("Project URL", text: $timerManager.supabaseUrl, prompt: Text(verbatim: "https://your-project.supabase.co"))
-                    }
-                    field("Anon key") {
-                        SecureField("Anon key", text: $timerManager.supabaseKey, prompt: Text("Paste the anon public key"))
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-                .disabled(!timerManager.remoteControlEnabled)
-                .opacity(timerManager.remoteControlEnabled ? 1 : 0.5)
+            }
 
+            section("Sync") {
+                SettingsRow(title: "Sync across devices", detail: "Use one timer on your Mac, phone and the web") {
+                    paperSwitch("Sync across devices", isOn: $timerManager.remoteControlEnabled)
+                }
                 if timerManager.remoteControlEnabled {
                     Hairline()
-                    HStack(spacing: 8) {
-                        Circle()
-                            .fill(SupabaseSync.shared.isActive ? Paper.olive : Paper.clay)
-                            .frame(width: 7, height: 7)
-                        Text(SupabaseSync.shared.isActive ? "Connected" : "Not connected — save a valid URL and key")
+                    if sync.isUnlocked {
+                        SettingsRow(title: "This Mac is connected", detail: sync.message) {
+                            Button("Disconnect") { Task { await sync.lock() } }
+                                .buttonStyle(PaperButtonStyle(prominence: .secondary, height: 32, fontSize: 13, cornerRadius: 8))
+                        }
+                    } else {
+                        unlockForm
                     }
-                    .font(.system(size: 12))
-                    .foregroundStyle(Paper.textMuted)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
                 }
             }
         }
         .padding(.horizontal, 32)
         .padding(.top, 8)
         .padding(.bottom, 28)
-        .frame(width: 520)
-        .foregroundStyle(Paper.text)
-        .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
-        .containerBackground(Paper.background, for: .window)
-        .onChange(of: timerManager.focusDurationMinutes) { _, _ in
-            timerManager.updateTimeForCurrentSettings()
+    }
+
+    private var unlockForm: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            field("Project URL") {
+                TextField("Project URL", text: $timerManager.supabaseUrl, prompt: Text(verbatim: "https://your-project.supabase.co"))
+            }
+            field("Publishable key") {
+                TextField("Publishable key", text: $timerManager.supabaseKey, prompt: Text("Paste the publishable (or anon) key"))
+            }
+            field("PIN") {
+                SecureField("PIN", text: $pin)
+                    .onSubmit(unlock)
+            }
+            HStack(spacing: 12) {
+                Text(sync.message)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Paper.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                Button(sync.isUnlocking ? "Connecting…" : "Connect", action: unlock)
+                    .buttonStyle(PaperButtonStyle(prominence: .secondary, height: 32, fontSize: 13, cornerRadius: 8))
+                    .disabled(!canUnlock)
+            }
         }
-        .onChange(of: timerManager.shortBreakDurationMinutes) { _, _ in
-            timerManager.updateTimeForCurrentSettings()
-        }
-        .onChange(of: timerManager.longBreakDurationMinutes) { _, _ in
-            timerManager.updateTimeForCurrentSettings()
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    private var canUnlock: Bool {
+        !sync.isUnlocking && !timerManager.supabaseUrl.isEmpty && !timerManager.supabaseKey.isEmpty && !pin.isEmpty
+    }
+
+    private func unlock() {
+        guard canUnlock else { return }
+        Task {
+            if await sync.unlock(pin: pin) { pin = "" }
         }
     }
 

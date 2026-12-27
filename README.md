@@ -8,13 +8,14 @@ A minimal, native macOS Pomodoro Timer that lives in your menu bar. Built with S
 
 - **⏱ Pomodoro Timer** — Focus / Short Break / Long Break cycle with 4-session rounds
 - **📊 Dashboard** — Today's focus time, session count, streak tracker, weekly bar chart, and 30-day heatmap
+- **✍️ Log Forgotten Time** — Add focus time you forgot to track to any of the last 30 days, or remove time from a day in Settings, with undo
 - **🔥 Streak Tracking** — Configurable daily minimum (default: 25 min) to count toward your streak
 - **🔔 Completion Sound** — Choose from 14 macOS system sounds (Ping, Glass, Hero, etc.)
 - **⚙️ Customizable** — Adjustable focus/break durations, auto-start breaks toggle
 - **🎨 Appearance** — Pick an accent color (Clay, Fig, Kraft, Aqua, Violet, Graphite) and a display font (Serif, Sans, Rounded, Mono); changes apply instantly
 - **🖥 Menu Bar App** — Lives in the menu bar with a live countdown and a mark showing where you are in the four-session round; click it for controls and today's stats. No Dock icon
 - **💾 Persistent Stats** — 365 days of focus history saved via UserDefaults
-- **📱 Remote Control** — Start, pause, stop, and skip sessions from your phone via a web UI
+- **📱 Sync Across Devices** — A web app with the same timer, dashboard and settings as the Mac app, sharing one timer and one focus history, even while the Mac is off
 
 ## Build & Run
 
@@ -37,67 +38,57 @@ open Pomodoro.app
 
 1. **Start/Pause** — Click play/pause in the window or use the menu bar dropdown
 2. **Show Window** — Click the menu bar item → "Open Pomodoro" (⌘O)
-3. **Dashboard** — Switch to the Dashboard tab (⌘2) to see your stats, streak, and heatmap
+3. **Dashboard** — Switch to the Dashboard tab (⌘2) to see your stats, streak, and heatmap; click **Log time** to add hours you forgot to track
 4. **Settings** — ⌘, to configure durations, sounds, and streak minimum
 5. **Quit** — Menu bar → "Quit Pomodoro" (⌘Q)
 
-## Remote Control (Phone)
+## Sync Across Devices
 
-Control the timer from your phone browser using Supabase (real-time database) and Vercel (web UI). Both are free for personal use.
+Optional. [Supabase](https://supabase.com) holds the timer, and [Vercel](https://vercel.com) serves the web page. Both have free plans that cover personal use. It's made for one person: you open the timer with a PIN, and there are no accounts.
+
+A running timer is stored as the time it ends, so it carries on with every device off. Focus time is shared too: each stretch counts once, however many devices saw it. The first time a Mac connects, it adds its existing history and passes on its durations and streak minimum.
 
 ### 1. Set up Supabase
 
-Create a free project at [supabase.com](https://supabase.com), then run this SQL in the editor:
+1. Create a project at [supabase.com](https://supabase.com).
+2. Open the **SQL Editor** and run each file in [`supabase/migrations`](supabase/migrations) once, in order.
+3. Set your PIN (4 to 12 digits) by running this there too: `select pomodoro.set_pin('1234');`
+4. From the project's API settings, copy the **project URL** and the **publishable key** (called the **anon key** in older projects). Never use the secret or `service_role` key.
 
-```sql
-create table timer_state (
-  id int primary key default 1 check (id = 1),
-  timer_state text not null default 'stopped',
-  session_state text not null default 'focus',
-  time_remaining int not null default 1500,
-  session_count int not null default 0,
-  command text default null,
-  updated_at timestamptz default now()
-);
-insert into timer_state default values;
-alter table timer_state enable row level security;
-create policy "Allow all with anon key" on timer_state for all using (true) with check (true);
-```
+Each device asks for the PIN once. After five wrong tries in a row, the PIN locks for a minute, then for longer each time, up to a day; devices you've already unlocked keep working. Run `set_pin` again to change the PIN, clear a lock, or disconnect every device. Don't commit your PIN.
 
-Note your **Project URL** and **anon public key** from Project Settings → API.
+If you set up the earlier remote control version, its table can be changed by anyone who has your key. Once you've switched over, remove it with `drop table public.timer_state;`.
 
-### 2. Configure the Mac app
+### 2. Connect the Mac app
 
-Open Settings (⌘,) → **Remote Control**:
-- Paste your Supabase URL and anon key
-- Toggle **Enable Remote Control** on
+Rebuild the app, then open Settings (⌘,) → **Sync**, turn on **Sync across devices**, and enter the URL, key and PIN.
 
-### 3. Deploy the web UI
+### 3. Deploy the web page
+
+Try it locally first:
 
 ```bash
 cd web
-cp .env.local.example .env.local
-# Fill in NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_ANON_KEY,
-# AUTH_PASSWORD (your chosen password), and AUTH_SECRET (see below)
-```
-
-Generate a random secret for `AUTH_SECRET`:
-```bash
-openssl rand -hex 32
-```
-
-Test locally first:
-```bash
+cp .env.local.example .env.local   # then fill in the URL and key
 npm install
-npm run dev   # open http://localhost:3000
+npm run dev                        # open http://localhost:3000
 ```
 
-Deploy to Vercel (add the same env vars in Vercel project settings):
-```bash
-npx vercel
-```
+Then on Vercel:
 
-Open the deployed URL on your phone, enter your password, and control the timer from anywhere.
+1. Import the GitHub repository as a new project.
+2. Set **Root Directory** to `web`.
+3. Add `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_ANON_KEY` as environment variables.
+4. Deploy. Vercel deploys again on every push to `main`.
+
+`npm run build` writes plain files to `web/out`, so any static host works too.
+
+### Good to know
+
+- Durations, auto-start and the streak minimum are shared. Theme, accent color, font and sound are chosen per device.
+- An open session (tracking without a timer) belongs to the device it was started on.
+- The page plays a sound when a session ends while it's open. It can't ring while your phone is locked.
+- Supabase pauses free projects after a week without use. Resume it from the Supabase dashboard.
 
 ## Project Structure
 
@@ -107,20 +98,29 @@ Sources/Pomodoro/
 ├── TimerManager.swift     # Timer logic, persistence, streak calculation
 ├── ContentView.swift      # Main window: Timer / Dashboard switcher and timer screen
 ├── StatsView.swift        # Dashboard: stats, weekly chart, heatmap
-├── SettingsView.swift     # Preferences: durations, sound, streak min, remote control
+├── LogTimeView.swift      # Popover for adding or removing a day's focus time by hand
+├── FocusHistory.swift     # Focus time waiting to be synced
+├── SettingsView.swift     # Preferences: durations, sound, streak min, remove time, sync
 ├── MenuBarView.swift      # Menu bar label (live cycle mark + countdown) and popover
 ├── Paper.swift            # Warm "Paper" palette, type, and shared components
-├── SupabaseSync.swift     # Remote control: pushes status, polls commands via URLSession
+├── SupabaseSync.swift     # PIN unlock and two-way timer sync with Supabase via URLSession
 └── GlassEffect.swift      # macOS 26 glass / material view modifiers
 
 scripts/make_icon.swift    # Renders AppIcon.icns and the web icon (swift scripts/make_icon.swift)
 
-web/                       # Phone control UI (Next.js + Supabase)
+supabase/migrations/       # Timer table, access rules and the functions that change it
+
+web/                       # Web version of the app (static Next.js page)
 ├── app/
-│   ├── page.tsx           # Timer control UI with real-time updates
-│   ├── login/page.tsx     # Password login
-│   └── api/auth/route.ts  # Auth API (sets/clears session cookie)
-└── middleware.ts          # Protects all routes with cookie auth
+│   ├── page.tsx           # Frame: PIN check, Timer / Dashboard switcher
+│   ├── TimerView.tsx      # Cycle ring, timer and open session
+│   ├── Dashboard.tsx      # Today, weekly chart, heatmap
+│   ├── LogTime.tsx        # Adding or removing a day's focus time
+│   ├── Settings.tsx       # Preferences
+│   ├── Unlock.tsx         # PIN screen
+│   ├── ui.tsx             # Shared controls and icons
+│   └── globals.css        # "Paper" palette and layout, matching Paper.swift
+└── lib/                   # Shared timer and history, open session, sounds, preferences
 ```
 
 ## License
