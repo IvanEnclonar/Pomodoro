@@ -95,10 +95,26 @@ function App({ supabase, token, onLock, preferences, changePreferences }: AppPro
 
   if (!timer) return <Message>{error || 'Connecting…'}</Message>
 
+  const isCounting = open.isOpen ? open.running : timer.status === 'running'
+  const toggle = () => (open.isOpen ? open.toggle() : state.send(isCounting ? 'pause' : 'start'))
+
   return (
     <div className="app">
       <header>
-        <Segmented label="View" options={TABS} value={tab} onChange={setTab} />
+        <div className="tabs">
+          <Segmented label="View" options={TABS} value={tab} onChange={setTab} />
+          {tab === 'dashboard' && (open.isOpen || timer.status !== 'stopped') && (
+            <button
+              className={`mini-timer ${open.isOpen ? 'focus' : timer.phase}`}
+              title={isCounting ? 'Pause' : 'Resume'}
+              aria-label={`${isCounting ? 'Pause' : 'Resume'} ${open.isOpen ? 'open session' : PHASE_NAMES[timer.phase].toLowerCase()}`}
+              onClick={toggle}
+            >
+              <Icon name={isCounting ? 'pause' : 'play'} size={12} />
+              {open.isOpen ? openClock(open.elapsed) : clock(remaining)}
+            </button>
+          )}
+        </div>
         <button className="settings-button" title="Settings" aria-label="Settings" onClick={() => setShowsSettings(true)}>
           <Icon name="sliders" size={17} />
         </button>
