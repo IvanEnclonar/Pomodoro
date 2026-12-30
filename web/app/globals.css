@@ -147,6 +147,9 @@ select {
   color: var(--muted);
 }
 .settings-button { position: absolute; right: 16px; }
+.tabs { position: relative; }
+/* The timer, while the dashboard covers it. Only wide windows have room. */
+.mini-timer { display: none; }
 .banner { padding: 4px 24px; text-align: center; }
 
 .message, .unlock { display: grid; place-content: center; min-height: 100dvh; padding: 24px; }
@@ -203,6 +206,7 @@ select {
 
 /* Dashboard */
 .dashboard {
+  --bar-height: 112px;
   display: grid;
   gap: 28px;
   width: 100%;
@@ -254,6 +258,41 @@ select {
 .heat-2 { background: color-mix(in srgb, var(--accent) 50%, var(--bg)); }
 .heat-3 { background: color-mix(in srgb, var(--accent) 85%, var(--bg)); }
 .heat-4 { background: light-dark(color-mix(in srgb, var(--accent) 82%, black), color-mix(in srgb, var(--accent) 80%, white)); }
+
+/* Wide windows: the two charts sit side by side. */
+@media (min-width: 900px) {
+  .mini-timer {
+    position: absolute;
+    top: 0;
+    left: calc(100% + 8px);
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    height: 32px;
+    padding: 0 10px;
+    border-radius: 8px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    color: var(--accent);
+  }
+  .mini-timer.shortBreak { color: var(--olive); }
+  .mini-timer.longBreak { color: var(--sky); }
+  .mini-timer:hover { background: var(--control); }
+  .dashboard {
+    --bar-height: 263px;
+    grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+    gap: 44px 72px;
+    max-width: 1120px;
+    padding-top: 28px;
+  }
+  .dashboard section:first-of-type { grid-column: 1 / -1; }
+  .stats { padding: 22px 0; }
+  .stats dd { font-size: 40px; }
+  [data-font='mono'] .stats dd { font-size: 32px; }
+  .column { height: 306px; }
+  .bar { width: 52px; }
+  .month { grid-template-columns: repeat(7, minmax(0, 48px)); justify-content: space-between; }
+}
 
 /* Dialogs */
 dialog { padding: 0; border: 1px solid var(--border); background: var(--bg); color: var(--text); box-shadow: 0 16px 48px rgb(0 0 0 / 0.25); }

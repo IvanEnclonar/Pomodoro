@@ -89,7 +89,7 @@ export default function Dashboard({ state }: { state: TimerState }) {
               >
                 <div className="column">
                   {showsLabel && <span className="bar-label">{duration(day.seconds)}</span>}
-                  <div className="bar" style={{ height: day.seconds > 0 ? Math.max((day.seconds / peak) * 112, 3) : 0 }} />
+                  <div className="bar" style={{ height: day.seconds > 0 ? `max(3px, var(--bar-height) * ${day.seconds / peak})` : 0 }} />
                 </div>
                 <span className="weekday">{day.date.toLocaleDateString(undefined, { weekday: 'narrow' })}</span>
               </div>
